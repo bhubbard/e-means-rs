@@ -5,6 +5,7 @@ use std::time::Instant;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::distance::{AssignBackend, AssignOut, Metric, assign_rows};
@@ -483,11 +484,7 @@ impl Emeans {
 
         for (chunk_idx, idx_chunk) in indices.chunks(chunk_size).enumerate() {
             let m = idx_chunk.len();
-            gathered.clear();
-            gathered.reserve(m * d);
-            for &row_id in idx_chunk {
-                gathered.extend_from_slice(&x[row_id * d..(row_id + 1) * d]);
-            }
+            gather_rows_into(x, idx_chunk, d, &mut gathered);
 
             d1_buf.resize(m, 0.0);
             l1_buf.resize(m, 0);
@@ -1136,12 +1133,10 @@ impl Emeans {
                 self.centroids.clone()
             };
             let chunk_size = self.cfg.assignment_chunk_size;
+            let mut gathered = Vec::new();
             for chunk in search.chunks(chunk_size) {
                 let m = chunk.len();
-                let mut gathered = Vec::with_capacity(m * d);
-                for &idx in chunk {
-                    gathered.extend_from_slice(&x[idx * d..(idx + 1) * d]);
-                }
+                gather_rows_into(x, chunk, d, &mut gathered);
                 let mut d1 = vec![0.0f32; m];
                 let mut l1 = vec![0usize; m];
                 let mut out = AssignOut {
@@ -1341,4 +1336,24 @@ fn l2_sqr_f64(a: &[f32], b: &[f32]) -> f64 {
         sum += diff * diff;
     }
     sum
+}
+
+/// Gather `indices.len()` rows of dimension `d` from `x` into `out`,
+/// using parallel copies for larger chunks (matching upstream faiss#6218).
+fn gather_rows_into(x: &[f32], indices: &[usize], d: usize, out: &mut Vec<f32>) {
+    const PARALLEL_GATHER_MIN_ROWS: usize = 1024;
+    let m = indices.len();
+    if m >= PARALLEL_GATHER_MIN_ROWS {
+        out.resize(m * d, 0.0);
+        out.par_chunks_mut(d).enumerate().for_each(|(i, dst)| {
+            let row_id = indices[i];
+            dst.copy_from_slice(&x[row_id * d..(row_id + 1) * d]);
+        });
+    } else {
+        out.clear();
+        out.reserve(m * d);
+        for &row_id in indices {
+            out.extend_from_slice(&x[row_id * d..(row_id + 1) * d]);
+        }
+    }
 }
